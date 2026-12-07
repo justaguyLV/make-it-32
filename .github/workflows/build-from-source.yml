@@ -1,0 +1,91 @@
+name: Build from source as 32-bit
+
+on:
+  workflow_dispatch:
+    inputs:
+      repo:
+        description: "Source repo (owner/name or full git URL)"
+        required: true
+      ref:
+        description: "Branch / tag / commit (blank = default)"
+        required: false
+        default: ""
+      subdir:
+        description: "Android project folder inside the repo"
+        required: false
+        default: "."
+      gradle_task:
+        description: "Gradle task"
+        required: false
+        default: "assembleRelease"
+      java_version:
+        description: "JDK version"
+        required: false
+        default: "17"
+      extra_args:
+        description: "Extra Gradle args"
+        required: false
+        default: ""
+      publish_release:
+        description: "Publish result as a GitHub Release"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    env:
+      SRC: ${{ inputs.repo }}
+      REF: ${{ inputs.ref }}
+      SUBDIR: ${{ inputs.subdir }}
+      TASK: ${{ inputs.gradle_task }}
+      EXTRA: ${{ inputs.extra_args }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: ${{ inputs.java_version }}
+
+      - name: Clone source
+        run: |
+          case "$SRC" in
+            http*|git@*) URL="$SRC" ;;
+            *) URL="https://github.com/$SRC.git" ;;
+          esac
+          git clone --recurse-submodules "$URL" source
+          if [ -n "$REF" ]; then git -C source checkout "$REF"; fi
+
+      - name: Accept SDK licenses
+        run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
+
+      - name: Force 32-bit ABI in project files
+        run: python3 tools/patch_abi.py source
+
+      - name: Build
+        working-directory: source
+        run: |
+          cd "$SUBDIR"
+          GR=./gradlew
+          if [ -f gradlew ]; then chmod +x gradlew; else GR=gradle; fi
+          $GR $TASK -Pandroid.injected.build.abi=armeabi-v7a $EXTRA --no-daemon --stacktrace
+
+      - name: Verify, strip leftovers and sign
+        run: python3 tools/apk32.py --dir "source/$SUBDIR" --out out
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: apk-32bit
+          path: out/*.apk
+
+      - name: Publish release
+        if: ${{ inputs.publish_release }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "32bit-${{ github.run_number }}" out/*.apk \
+            --title "32-bit build of $SRC" --notes "Built from $SRC ${REF:-default branch}"
